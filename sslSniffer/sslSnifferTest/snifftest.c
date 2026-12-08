@@ -114,6 +114,17 @@ enum {
     #define STORE_DATA_BLOCK_SZ 1024
 #endif
 
+#ifdef WOLFSSL_SNIFFER_STORE_DATA_CB
+/* The store data callback is invoked once per decrypted record, with
+ * decryptBufOffset restarting at zero for each record, so the write position
+ * must be tracked here across all records of a packet. */
+typedef struct StoreDataCtx {
+    byte*        data;
+    unsigned int allocSz; /* bytes allocated for data */
+    unsigned int used;    /* bytes of plaintext written to data */
+} StoreDataCtx;
+#endif
+
 #if defined(HAVE_ECC) && !defined(NO_ECC_SECP) && (!defined(NO_ECC256) || defined(HAVE_ALL_CURVES))
     #define DEFAULT_SERVER_EPH_KEY_ECC "../../certs/statickeys/ecc-secp256r1.pem"
 #else
@@ -317,30 +328,45 @@ static int myWatchCb(void* vSniffer,
 static int myStoreDataCb(const unsigned char* decryptBuf,
         unsigned int decryptBufSz, unsigned int decryptBufOffset, void* ctx)
 {
-    byte** data = (byte**)ctx;
+    StoreDataCtx* store = (StoreDataCtx*)ctx;
     unsigned int qty;
+    unsigned int remaining;
 
-    if (data == NULL)
+    if (store == NULL || decryptBuf == NULL)
         return -1;
 
     if (decryptBufSz < decryptBufOffset)
         return -1;
 
-    qty = min(decryptBufSz - decryptBufOffset, STORE_DATA_BLOCK_SZ);
+    remaining = decryptBufSz - decryptBufOffset;
+    qty = min(remaining, STORE_DATA_BLOCK_SZ);
 
-    if (*data == NULL) {
+    /* keep room for all of this record plus a null terminator */
+    if (store->used > store->allocSz ||
+            remaining > ~0U - 1U - store->used)
+        return -1;
+
+    if (store->used + remaining + 1 > store->allocSz) {
         byte* tmpData;
-        tmpData = (byte*)XREALLOC(*data, decryptBufSz + 1,
+        unsigned int newSz = store->used + remaining + 1;
+
+        tmpData = (byte*)XREALLOC(store->data, newSz,
                 NULL, DYNAMIC_TYPE_TMP_BUFFER);
         if (tmpData == NULL) {
-            XFREE(*data, NULL, DYNAMIC_TYPE_TMP_BUFFER);
-            *data = NULL;
+            if (store->data != NULL)
+                XMEMSET(store->data, 0, store->used);
+            XFREE(store->data, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            store->data = NULL;
+            store->allocSz = 0;
+            store->used = 0;
             return -1;
         }
-        *data = tmpData;
+        store->data = tmpData;
+        store->allocSz = newSz;
     }
 
-    XMEMCPY(*data + decryptBufOffset, decryptBuf + decryptBufOffset, qty);
+    XMEMCPY(store->data + store->used, decryptBuf + decryptBufOffset, qty);
+    store->used += qty;
 
     return qty;
 }
@@ -751,7 +777,11 @@ static int DecodePacket(byte* packet, int length, int packetNumber, char err[])
     int     chainSz;
     void*   chain;
     byte*   data         = NULL; /* pointer to decrypted data */
+    int     dataSz       = 0;    /* bytes of decrypted data */
     SSLInfo sslInfo;
+#if defined(WOLFSSL_SNIFFER_STORE_DATA_CB) && !defined(WOLFSSL_ASYNC_CRYPT)
+    StoreDataCtx store;
+#endif
 #ifdef WOLFSSL_SNIFFER_CHAIN_INPUT
     struct iovec chains[CHAIN_INPUT_COUNT];
     unsigned int remainder;
@@ -800,19 +830,29 @@ static int DecodePacket(byte* packet, int length, int packetNumber, char err[])
         }
     }
 
+    dataSz = ret;
+
 #elif defined(WOLFSSL_SNIFFER_CHAIN_INPUT) && \
       defined(WOLFSSL_SNIFFER_STORE_DATA_CB)
+    XMEMSET(&store, 0, sizeof(store));
     ret = ssl_DecodePacketWithChainSessionInfoStoreData(chain, chainSz,
-            &data, &sslInfo, err);
+            &store, &sslInfo, err);
+    data = store.data;
+    dataSz = (int)store.used;
 #elif defined(WOLFSSL_SNIFFER_CHAIN_INPUT)
     (void)sslInfo;
     ret = ssl_DecodePacketWithChain(chain, chainSz, &data, err);
+    dataSz = ret;
 #elif defined(WOLFSSL_SNIFFER_STORE_DATA_CB)
+    XMEMSET(&store, 0, sizeof(store));
     ret = ssl_DecodePacketWithSessionInfoStoreData(packet,
-            length, &data, &sslInfo, err);
+            length, &store, &sslInfo, err);
+    data = store.data;
+    dataSz = (int)store.used;
 #else
     ret = ssl_DecodePacketWithSessionInfo(packet, length, &data,
                                             &sslInfo, err);
+    dataSz = ret;
 #endif
 
     if (ret < 0) {
@@ -821,16 +861,20 @@ static int DecodePacket(byte* packet, int length, int packetNumber, char err[])
         hadBadPacket = 1;
     }
 
-    if (data != NULL && ret > 0) {
+    if (data != NULL && ret > 0 && dataSz > 0) {
         /* Convert non-printable data to periods. */
-        for (j = 0; j < ret; j++) {
+        for (j = 0; j < dataSz; j++) {
             if (isprint(data[j]) || isspace(data[j])) continue;
             data[j] = '.';
         }
-        data[ret] = 0;
+        data[dataSz] = 0;
         printf("SSL App Data(%d:%d):%s\n", packetNumber, ret, data);
-        ssl_FreeZeroDecodeBuffer(&data, ret, err);
+        ssl_FreeZeroDecodeBuffer(&data, dataSz, err);
     }
+#if defined(WOLFSSL_SNIFFER_STORE_DATA_CB) && !defined(WOLFSSL_ASYNC_CRYPT)
+    if (data != NULL)
+        ssl_FreeZeroDecodeBuffer(&data, dataSz, err);
+#endif
 
     (void)isChain;
     (void)chain;
