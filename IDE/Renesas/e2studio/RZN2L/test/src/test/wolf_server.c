@@ -95,7 +95,8 @@ int wolfSSL_TLS_server_do(void *pvParam)
 {
     int ret;
     WOLFSSL *ssl = NULL;
-    word32  len;
+    int     len;
+    word32  replyLen;
     #define BUFF_SIZE 256
     char buff[BUFF_SIZE];
 
@@ -111,7 +112,9 @@ int wolfSSL_TLS_server_do(void *pvParam)
 
     /* Send/Receive Message */
     const char *reply = "I hear ya fa shizzle!\n";
-    len = (word32)XSTRLEN(*reply);
+    replyLen = (word32)XSTRLEN(reply);
+    if (replyLen > sizeof(buff) - 1)
+        replyLen = sizeof(buff) - 1;
 
     /* Attempt to open the socket. */
     xListeningSocket = FreeRTOS_socket(FREERTOS_AF_INET,
@@ -170,10 +173,10 @@ int wolfSSL_TLS_server_do(void *pvParam)
 
         /* Write our reply into buff */
         memset(buff, 0, sizeof(buff));
-        memcpy(buff, reply, len);
+        memcpy(buff, reply, replyLen);
 
         /* Reply back to the client */
-        if (wolfSSL_write(ssl, buff, len) != len) {
+        if (wolfSSL_write(ssl, buff, (int)replyLen) != (int)replyLen) {
             printf("ERROR: SSL Write(%d)\n", wolfSSL_get_error(ssl, 0));
         }
 
