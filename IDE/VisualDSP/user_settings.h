@@ -274,6 +274,10 @@ extern "C" {
 /* DES3 */
 #undef NO_DES3
 #if 1
+    /* 3DES stays in wolfCrypt for the FIPS module, but is never offered or
+     * accepted as a TLS cipher suite. */
+    #undef  NO_DES3_TLS_SUITES
+    #define NO_DES3_TLS_SUITES
 #else
     #define NO_DES3
 #endif
@@ -583,10 +587,7 @@ extern "C" {
 
 
 #undef WOLFSSL_ALLOW_SSLV3
-#define WOLFSSL_ALLOW_SSLV3
-
 #undef WOLFSSL_ALLOW_TLSV10
-#define WOLFSSL_ALLOW_TLSV10
 
 
 /* ------------------------------------------------------------------------- */
@@ -632,7 +633,7 @@ extern "C" {
 #define NO_RC4
 
 #undef  NO_OLD_TLS
-//#define NO_OLD_TLS
+#define NO_OLD_TLS
 
 #undef  NO_PSK
 #define NO_PSK
@@ -724,11 +725,11 @@ extern "C" {
    #define HAVE_FFDHE_4096
    #define WC_RSA_PSS
 
-   /* for static ciphers */
-   #define WOLFSSL_STATIC_RSA
+   /* for static ciphers. Do not add WOLFSSL_STATIC_RSA or WOLFSSL_SNIFFER
+    * (which forces static RSA and static DH on): those suites have no
+    * forward secrecy. */
    #define WOLFSSL_STATIC_PSK
    #define WOLFSSL_STATIC_EPHEMERAL
-   #define WOLFSSL_SNIFFER
 
    /* TEMPORARY */
    #define USING_JTAG
