@@ -140,6 +140,16 @@
     /* Cache unclosed Sessions for 15 minutes since last used */
 #endif
 
+#ifndef WOLFSSL_SNIFFER_SYN_TIMEOUT
+    #define WOLFSSL_SNIFFER_SYN_TIMEOUT 30
+    /* Drop sessions that never saw a client hello after 30 seconds */
+#endif
+
+#ifndef WOLFSSL_SNIFFER_MAX_SESSIONS
+    #define WOLFSSL_SNIFFER_MAX_SESSIONS 1024
+    /* Most sessions held in the session table at once */
+#endif
+
 /* Misc constants */
 enum {
     MAX_SERVER_ADDRESS = 128, /* maximum server address length */
@@ -588,6 +598,8 @@ static THREAD_LS_T SnifferSession* SessionTable[HASH_SIZE];
 static WC_THREADSHARED wolfSSL_Mutex SessionMutex WOLFSSL_MUTEX_INITIALIZER_CLAUSE(SessionMutex);
 #endif
 static THREAD_LS_T int SessionCount = 0;
+static THREAD_LS_T int ActiveSessionCount = 0;
+static THREAD_LS_T time_t LastStaleSweep = 0;
 
 static WC_THREADSHARED int RecoveryEnabled    = 0;  /* global switch */
 static WC_THREADSHARED int MaxRecoveryMemory  = -1;
@@ -896,6 +908,7 @@ void ssl_FreeSniffer(void)
     }
     XMEMSET(SessionTable, 0, sizeof(SessionTable));
     SessionCount = 0;
+    ActiveSessionCount = 0;
 
     /* Then server (wolfSSL_CTX) */
     srv = ServerList;
@@ -5281,6 +5294,8 @@ static void RemoveSession(SnifferSession* session, IpInfo* ipInfo,
                 previous->next = current->next;
             else
                 SessionTable[row] = current->next;
+            if (ActiveSessionCount > 0)
+                ActiveSessionCount--;
             FreeSnifferSession(session);
             TraceRemovedSession();
             break;
@@ -5302,18 +5317,57 @@ static void RemoveStaleSessions(void)
 {
     word32 i;
     SnifferSession* session;
+    time_t now = wc_Time(NULL);
 
+    LastStaleSweep = now;
     for (i = 0; i < HASH_SIZE; i++) {
         session = SessionTable[i];
         while (session) {
             SnifferSession* next = session->next;
-            if (wc_Time(NULL) >= session->lastUsed + WOLFSSL_SNIFFER_TIMEOUT) {
+            time_t timeout = session->flags.clientHello ?
+                WOLFSSL_SNIFFER_TIMEOUT : WOLFSSL_SNIFFER_SYN_TIMEOUT;
+            if (now >= session->lastUsed + timeout) {
                 TraceStaleSession();
                 RemoveSession(session, NULL, NULL, i);
             }
             session = next;
         }
     }
+}
+
+
+/* Make room in the Session Table for one more session, have a lock.
+ * Evicts the least recently used session that has not seen a client hello
+ * when the table is full. Returns 0 if there is room, -1 otherwise. */
+static int MakeSessionRoom(void)
+{
+    word32 i;
+    word32 oldestRow = 0;
+    SnifferSession* session;
+    SnifferSession* oldest = NULL;
+
+    if (ActiveSessionCount < WOLFSSL_SNIFFER_MAX_SESSIONS)
+        return 0;
+
+    TraceFindingStale();
+    RemoveStaleSessions();
+    if (ActiveSessionCount < WOLFSSL_SNIFFER_MAX_SESSIONS)
+        return 0;
+
+    for (i = 0; i < HASH_SIZE; i++) {
+        for (session = SessionTable[i]; session; session = session->next) {
+            if (session->flags.clientHello == 0 &&
+                    (oldest == NULL || session->lastUsed < oldest->lastUsed)) {
+                oldest = session;
+                oldestRow = i;
+            }
+        }
+    }
+    if (oldest == NULL)
+        return -1;
+
+    RemoveSession(oldest, NULL, NULL, oldestRow);
+    return 0;
 }
 
 void ssl_RemoveStaleSessions(void)
@@ -5408,15 +5462,40 @@ static SnifferSession* CreateSession(IpInfo* ipInfo, TcpInfo* tcpInfo,
     /* add it to the session table */
     LOCK_SESSION();
 
-    session->next = SessionTable[row];
-    SessionTable[row] = session;
+    /* A new SYN on a 4-tuple replaces any session already held for it, so
+     * retransmitted SYNs do not each keep a session. */
+    {
+        SnifferSession* current = SessionTable[row];
+        while (current) {
+            SnifferSession* next = current->next;
+            if (current->srvPort == session->srvPort &&
+                    current->cliPort == session->cliPort &&
+                    MatchAddr(current->server, session->server) &&
+                    MatchAddr(current->client, session->client)) {
+                RemoveSession(current, NULL, NULL, (word32)row);
+            }
+            current = next;
+        }
+    }
 
     SessionCount++;
 
-    if ( (SessionCount % HASH_SIZE) == 0) {
+    if ((SessionCount % HASH_SIZE) == 0 ||
+            wc_Time(NULL) >= LastStaleSweep + WOLFSSL_SNIFFER_SYN_TIMEOUT) {
         TraceFindingStale();
         RemoveStaleSessions();
     }
+
+    if (MakeSessionRoom() != 0) {
+        UNLOCK_SESSION();
+        SetError(MEMORY_STR, error, NULL, 0);
+        FreeSnifferSession(session);
+        return NULL;
+    }
+
+    session->next = SessionTable[row];
+    SessionTable[row] = session;
+    ActiveSessionCount++;
 
     UNLOCK_SESSION();
 
