@@ -522,7 +522,10 @@ extern "C" {
     #define USE_WOLF_STRTOK
     #define XSTRTOK(s1,d,ptr) wc_strtok((s1),(d),(ptr))
 
-    #define XSTRNSTR(s1,s2,n) FCL_STRSTR((s1),(s2))
+    /* PEM buffers are not NUL terminated; the search must honor n. */
+    #undef  USE_WOLF_STRNSTR
+    #define USE_WOLF_STRNSTR
+    #define XSTRNSTR(s1,s2,n) wolfSSL_strnstr((s1),(s2),(n))
 
     #define XMEMCPY(d,s,l)    FCL_MEMCPY((d),(s),(l))
     #define XMEMSET(b,c,l)    FCL_MEMSET((b),(c),(l))
