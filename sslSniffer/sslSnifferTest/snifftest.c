@@ -778,6 +778,7 @@ static int DecodePacket(byte* packet, int length, int packetNumber, char err[])
     void*   chain;
     byte*   data         = NULL; /* pointer to decrypted data */
     int     dataSz       = 0;    /* bytes of decrypted data */
+    int     printSz      = 0;    /* plaintext bytes to print */
     SSLInfo sslInfo;
 #if defined(WOLFSSL_SNIFFER_STORE_DATA_CB) && !defined(WOLFSSL_ASYNC_CRYPT)
     StoreDataCtx store;
@@ -862,12 +863,15 @@ static int DecodePacket(byte* packet, int length, int packetNumber, char err[])
     }
 
     if (data != NULL && ret > 0 && dataSz > 0) {
+        /* Scan and terminate only plaintext, and never past bytes stored. */
+        printSz = (ret < dataSz) ? ret : dataSz;
+
         /* Convert non-printable data to periods. */
-        for (j = 0; j < dataSz; j++) {
+        for (j = 0; j < printSz; j++) {
             if (isprint(data[j]) || isspace(data[j])) continue;
             data[j] = '.';
         }
-        data[dataSz] = 0;
+        data[printSz] = 0;
         printf("SSL App Data(%d:%d):%s\n", packetNumber, ret, data);
         ssl_FreeZeroDecodeBuffer(&data, dataSz, err);
     }

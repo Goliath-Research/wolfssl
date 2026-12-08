@@ -6579,9 +6579,20 @@ doPart:
 
                 #if defined(HAVE_ENCRYPT_THEN_MAC) && \
                     !defined(WOLFSSL_AEAD_ONLY)
+                    /* ETM keeps the MAC outside the decrypted payload. padSz
+                     * already includes that MAC size, so do not subtract both. */
                     if (ssl->options.startedETMRead)
                         ret -= MacSize(ssl);
+                    else
                 #endif
+                    if (ret > 0) {
+                        /* DoApplicationData no longer removes padding or the
+                         * MAC/tag; curSize is still the full record. */
+                        if ((word32)ret < ssl->keys.padSz)
+                            ret = -1;
+                        else
+                            ret -= (int)ssl->keys.padSz;
+                    }
                     TraceGotData(ret);
                     if (ret > 0) {  /* may be blank message */
                         if (data != NULL) {
@@ -6611,7 +6622,7 @@ doPart:
                                 int stored;
 
                                 buf = ssl->buffers.clearOutputBuffer.buffer;
-                                bufSz = ssl->buffers.clearOutputBuffer.length;
+                                bufSz = (word32)ret;
                                 do {
                                     stored = StoreDataCb(buf, bufSz, offset,
                                             ctx);
